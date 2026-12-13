@@ -178,24 +178,24 @@ class TikTokRetryTests(unittest.TestCase):
 
 
 class TikTokSizeTests(unittest.TestCase):
-    @patch('tiktok_service.TELEGRAM_VIDEO_MAX_BYTES', 5)
-    @patch('tiktok_service._compress_video_bytes', return_value=b'small')
+    @patch('video_size.compress_video_bytes', return_value=b'small')
     def test_compresses_video_above_telegram_limit(self, compress):
-        result = tiktok_service._ensure_tiktok_video_size(b'123456')
+        result = tiktok_service.fit_telegram_video(b'123456', 5)
 
         self.assertEqual(result, b'small')
-        compress.assert_called_once_with(b'123456')
+        compress.assert_called_once_with(b'123456', 5)
 
-    @patch('tiktok_service.TELEGRAM_VIDEO_MAX_BYTES', 5)
-    @patch('tiktok_service._compress_video_bytes')
+    @patch('video_size.compress_video_bytes')
     def test_keeps_video_below_telegram_limit(self, compress):
-        result = tiktok_service._ensure_tiktok_video_size(b'12345')
+        result = tiktok_service.fit_telegram_video(b'12345', 5)
 
         self.assertEqual(result, b'12345')
         compress.assert_not_called()
 
     def test_calculates_bitrates_with_container_headroom(self):
-        video_bitrate, audio_bitrate = tiktok_service._target_bitrates(
+        from video_size import _target_bitrates
+
+        video_bitrate, audio_bitrate = _target_bitrates(
             duration=60,
             max_bytes=48_000_000,
         )

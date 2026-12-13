@@ -9,6 +9,7 @@ import yt_dlp
 from pytubefix import YouTube
 
 from settings import (
+    TELEGRAM_VIDEO_MAX_BYTES,
     YOUTUBE_COOKIES_FILE,
     YOUTUBE_PYTUBEFIX_ATTEMPTS,
     YT_DLP_FRAGMENT_RETRIES,
@@ -16,6 +17,32 @@ from settings import (
     YT_DLP_SOCKET_TIMEOUT,
 )
 from silent_logging import YT_DLP_LOGGER
+from video_size import fit_telegram_video
+
+
+def _size_limited_format(protocol=''):
+    # Leave room for muxing overhead and budget for audio separately.
+    total = TELEGRAM_VIDEO_MAX_BYTES * 95 // 100
+    audio = total // 10
+    audio_type = '' if protocol else '[ext=m4a][acodec^=mp4a]'
+
+    def size_filter(limit, estimated, allow_unknown=False):
+        if estimated:
+            unknown = '?' if allow_unknown else ''
+            return f'[filesize<=?{limit}][filesize_approx<={unknown}{limit}]'
+        return f'[filesize<={limit}]'
+
+    choices = []
+    for estimated in (False, True):
+        video_limit = size_filter(total - audio, estimated)
+        # YouTube HLS manifests often omit the audio bitrate, so keep its budget.
+        audio_limit = size_filter(audio, estimated, allow_unknown=bool(protocol))
+        combined_limit = size_filter(total, estimated)
+        video = f'bv{protocol}[ext=mp4][vcodec^=avc1]{video_limit}'
+        sound = f'ba{protocol}{audio_type}{audio_limit}'
+        combined = f'b{protocol}[ext=mp4][vcodec^=avc1][acodec^=mp4a]{combined_limit}'
+        choices.extend((f'{video}+{sound}', combined))
+    return '/'.join(choices)
 
 
 def _get_node_runtime_options():
@@ -33,7 +60,7 @@ def _get_node_runtime_options():
 
 def _get_ydl_options():
     options = {
-        'format': 'bestvideo+bestaudio/best',
+        'format': f'{_size_limited_format()}/bestvideo+bestaudio/best',
         'outtmpl': '%(id)s.%(ext)s',
         'quiet': True,
         'no_warnings': True,
@@ -56,17 +83,30 @@ def _get_ydl_options():
 
 
 PYTUBEFIX_CLIENTS = ('MWEB', 'ANDROID_VR')
-YOUTUBE_HLS_FORMAT = (
-    'bv[protocol^=m3u8][vcodec^=avc1][height<=1280]+ba[protocol^=m3u8]'
-    '/b[protocol^=m3u8][height<=1280]'
-)
+
+
+def _get_hls_format():
+    protocol = '[protocol^=m3u8]'
+    return (
+        f'{_size_limited_format(protocol)}/'
+        # Keep the existing HLS fallback when the manifest lacks useful size data.
+        'bv[protocol^=m3u8][vcodec^=avc1][height<=1280]+ba[protocol^=m3u8]'
+        '/b[protocol^=m3u8][height<=1280]'
+    )
 
 
 def _download_with_pytubefix_client(url, client):
-    stream = YouTube(url, client=client).streams.get_highest_resolution()
-    if stream is None:
+    streams = YouTube(url, client=client).streams.filter(
+        progressive=True, file_extension='mp4',
+    ).order_by('resolution').desc()
+    if not streams:
         raise RuntimeError('pytubefix did not find a downloadable video stream')
 
+    stream = next(
+        (candidate for candidate in streams
+         if candidate.filesize_approx <= TELEGRAM_VIDEO_MAX_BYTES),
+        streams[-1],
+    )
     buffer = BytesIO()
     stream.stream_to_buffer(buffer)
     return buffer.getvalue()
@@ -111,7 +151,8 @@ def _get_youtube_video_with_yt_dlp(url):
     # HLS can remain available when direct Google Video URLs reject playback.
     hls_options = dict(
         options,
-        format=YOUTUBE_HLS_FORMAT,
+        format=_get_hls_format(),
+        compat_opts={'manifest-filesize-approx'},
         merge_output_format='mp4',
         skip_unavailable_fragments=False,
     )
@@ -124,12 +165,24 @@ def get_youtube_video(url):
         raise ValueError("The provided URL is not a YouTube Shorts link.")
 
     try:
-        return _get_youtube_video_with_pytubefix(url)
+        video = _get_youtube_video_with_pytubefix(url)
     except Exception as pytubefix_error:
         try:
-            return _get_youtube_video_with_yt_dlp(url)
+            video = _get_youtube_video_with_yt_dlp(url)
         except Exception as yt_dlp_error:
             raise RuntimeError(
                 'Unable to download YouTube video with pytubefix or yt-dlp: '
                 f'{pytubefix_error}; {yt_dlp_error}'
             ) from yt_dlp_error
+    else:
+        if len(video) > TELEGRAM_VIDEO_MAX_BYTES:
+            try:
+                smaller = _get_youtube_video_with_yt_dlp(url)
+            except Exception:
+                # The completed download can still be compressed locally.
+                pass
+            else:
+                if smaller and len(smaller) < len(video):
+                    video = smaller
+
+    return fit_telegram_video(video, TELEGRAM_VIDEO_MAX_BYTES)

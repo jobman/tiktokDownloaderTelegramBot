@@ -6,6 +6,30 @@ import youtube_service
 
 
 class YouTubeOptionsTests(unittest.TestCase):
+    def test_hls_picks_smaller_video_when_audio_size_is_unknown(self):
+        formats = [
+            {
+                'format_id': 'audio', 'ext': 'mp4', 'protocol': 'm3u8_native',
+                'vcodec': 'none', 'acodec': 'mp4a.40.2',
+            },
+            {
+                'format_id': 'small', 'ext': 'mp4', 'protocol': 'm3u8_native',
+                'vcodec': 'avc1', 'acodec': 'none', 'height': 854,
+                'filesize_approx': 22_000_000,
+            },
+            {
+                'format_id': 'large', 'ext': 'mp4', 'protocol': 'm3u8_native',
+                'vcodec': 'avc1', 'acodec': 'none', 'height': 1280,
+                'filesize_approx': 75_000_000,
+            },
+        ]
+        with youtube_service.yt_dlp.YoutubeDL({'quiet': True}) as downloader:
+            select = downloader.build_format_selector(youtube_service._get_hls_format())
+            context = {'formats': formats, 'has_merged_format': False, 'incomplete_formats': False}
+            selected, = select(context)
+
+        self.assertEqual(selected['format_id'], 'small+audio')
+
     @patch('youtube_service._get_node_runtime_options', return_value={})
     @patch('youtube_service.YOUTUBE_COOKIES_FILE', None)
     def test_does_not_use_cookies_when_not_configured(self, runtime):
@@ -71,7 +95,7 @@ class YouTubeDownloadTests(unittest.TestCase):
         self.assertEqual(result, b'hls-video')
         self.assertEqual(download.call_count, 2)
         fallback_options = download.call_args.args[1]
-        self.assertEqual(fallback_options['format'], youtube_service.YOUTUBE_HLS_FORMAT)
+        self.assertEqual(fallback_options['format'], youtube_service._get_hls_format())
         self.assertEqual(fallback_options['merge_output_format'], 'mp4')
         self.assertFalse(fallback_options['skip_unavailable_fragments'])
 
@@ -102,9 +126,12 @@ class YouTubeDownloadTests(unittest.TestCase):
 
     @patch('youtube_service.YouTube')
     def test_downloads_progressive_stream_with_pytubefix(self, youtube):
+        oversized = MagicMock(filesize_approx=100_000_000)
         stream = MagicMock()
+        stream.filesize_approx = 10_000_000
         stream.stream_to_buffer.side_effect = lambda buffer: buffer.write(b'video')
-        youtube.return_value.streams.get_highest_resolution.return_value = stream
+        query = youtube.return_value.streams.filter.return_value
+        query.order_by.return_value.desc.return_value = [oversized, stream]
 
         result = youtube_service._get_youtube_video_with_pytubefix(
             'https://www.youtube.com/shorts/video-id'
@@ -116,6 +143,28 @@ class YouTubeDownloadTests(unittest.TestCase):
             client='MWEB',
         )
         stream.stream_to_buffer.assert_called_once()
+        oversized.stream_to_buffer.assert_not_called()
+
+    @patch('youtube_service.TELEGRAM_VIDEO_MAX_BYTES', 5)
+    @patch('youtube_service._get_youtube_video_with_pytubefix', return_value=b'123456789')
+    @patch('youtube_service._get_youtube_video_with_yt_dlp', return_value=b'12345')
+    @patch('video_size.compress_video_bytes')
+    def test_prefers_a_smaller_download_to_compression(self, compress, yt_dlp_download, pytubefix):
+        url = 'https://www.youtube.com/shorts/video-id'
+        self.assertEqual(youtube_service.get_youtube_video(url), b'12345')
+        yt_dlp_download.assert_called_once_with(url)
+        compress.assert_not_called()
+
+    @patch('youtube_service.TELEGRAM_VIDEO_MAX_BYTES', 5)
+    @patch('youtube_service._get_youtube_video_with_pytubefix', return_value=b'123456789')
+    @patch('youtube_service._get_youtube_video_with_yt_dlp', side_effect=RuntimeError('blocked'))
+    @patch('video_size.compress_video_bytes', return_value=b'12345')
+    def test_compresses_oversized_video_when_smaller_download_fails(
+        self, compress, yt_dlp_download, pytubefix,
+    ):
+        url = 'https://www.youtube.com/shorts/video-id'
+        self.assertEqual(youtube_service.get_youtube_video(url), b'12345')
+        compress.assert_called_once_with(b'123456789', 5)
 
     @patch('youtube_service.YOUTUBE_PYTUBEFIX_ATTEMPTS', 3)
     @patch('youtube_service.time.sleep')
